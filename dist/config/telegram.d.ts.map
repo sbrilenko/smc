@@ -1,1 +1,0 @@
-{"version":3,"file":"telegram.d.ts","sourceRoot":"","sources":["../../src/config/telegram.ts"],"names":[],"mappings":"AAIA,MAAM,WAAW,cAAc;IAC7B,OAAO,EAAE,OAAO,CAAA;IAChB,KAAK,EAAE,MAAM,CAAA;IACb,SAAS,CAAC,EAAE,YAAY,GAAG,MAAM,GAAG,UAAU,CAAA;CAC/C;AAID,eAAO,MAAM,cAAc,EAAE,cAI5B,CAAA"}
