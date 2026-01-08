@@ -1,0 +1,50 @@
+{
+  "servers": [
+    {
+      "name": "Pool 1 15m",
+      "symbols": [
+        "ETHUSDT",
+        "ZECUSDT",
+        "SOLUSDT",
+        "TAOUSDT",
+        "LINKUSDT",
+        "BCHUSDT",
+        "AVAXUSDT",
+        "GIGGLEUSDT",
+        "AAVEUSDT",
+        "DASHUSDT",
+        "ETCUSDT",
+        "ARUSDT",
+        "ENSUSDT",
+        "TRBUSDT",
+        "AUCTIONUSDT",
+        "BANANAUSDT",
+        "ILVUSDT",
+        "METISUSDT",
+        "EGLDUSDT",
+        "KSMUSDT"
+      ],
+      "interval": "15m",
+      "limit": 5000,
+      "port": 3200,
+      "check": 60,
+      "internalFilter": true
+    },
+    {
+      "name": "Pool 2 15m",
+      "symbols": [
+        "YFIUSDT",
+        "XVSUSDT",
+        "RPLUSDT",
+        "DCRUSDT",
+        "ALCXUSDT",
+        "FARMUSDT"
+      ],
+      "interval": "15m",
+      "limit": 5000,
+      "port": 3201,
+      "check": 60,
+      "internalFilter": true
+    }
+  ]
+}

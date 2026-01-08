@@ -1,0 +1,64 @@
+{
+  "servers": [
+    {
+      "name": "Pool 1 15m",
+      "symbols": [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "ZECUSDT",
+        "BNBUSDT",
+        "PAXGUSDT",
+        "AVAXUSDT",
+        "LINKUSDT",
+        "BCHUSDT",
+        "LTCUSDT"
+      ],
+      "interval": "15m",
+      "limit": 5000,
+      "port": 3300,
+      "check": 60,
+      "internalFilter": true
+    },
+    {
+      "name": "Pool 2 15m",
+      "symbols": [
+        "AAVEUSDT",
+        "TAOUSDT",
+        "GIGGLEUSDT",
+        "DASHUSDT",
+        "WBTCUSDT",
+        "ETCUSDT",
+        "AUCTIONUSDT",
+        "BNSOLUSDT",
+        "ARUSDT",
+        "BIFIUSDT"
+      ],
+      "interval": "15m",
+      "limit": 5000,
+      "port": 3301,
+      "check": 60,
+      "internalFilter": true
+    },
+    {
+      "name": "Pool 3 15m",
+      "symbols": [
+        "WBETHUSDT",
+        "TRBUSDT",
+        "EGLDUSDT",
+        "QNTUSDT",
+        "NMRUSDT",
+        "COMPUSDT",
+        "BANANAUSDT",
+        "ENSUSDT",
+        "RPLUSDT",
+        "METISUSDT"
+      ],
+      "interval": "15m",
+      "limit": 5000,
+      "port": 3302,
+      "check": 60,
+      "internalFilter": true
+    }
+  ]
+}
