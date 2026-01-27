@@ -11,6 +11,7 @@ import { KafkaService } from '../integrations/kafkaService.js'
 import { kafkaConfig } from '../config/kafka.js'
 import { ConfirmedStructureMessage, RecheckTaskMessage } from '../types/kafka.js'
 import { TelegramService } from '../integrations/telegramService.js'
+import { logSignalEvent, logAnalysisState } from '../utils/signalLogger.js'
 
 interface StructureLevel {
   high: number
@@ -237,7 +238,9 @@ async function main() {
   console.log('────────────────────────────────────────────')
   console.log('  Multi-symbol SMC Monitor')
   console.log('────────────────────────────────────────────')
-  console.log(`Symbols: ${symbols.join(', ')}`)
+  console.log(`Symbols (${symbols.length}):`)
+  symbols.forEach((s, i) => console.log(`  ${i + 1}. ${s}`))
+  console.log('────────────────────────────────────────────')
   console.log(`Interval: ${interval}`)
   console.log(`Candles: ${limit}`)
   console.log(`Check interval (fallback): ${checkInterval / 1000}s`)
@@ -298,6 +301,19 @@ async function main() {
       const events = ctx.watcher.applyAnalysisResult(result)
       ctx.snapshot = ctx.watcher.getSnapshot()
       ctx.lastAnalysis = Date.now()
+
+      // Log state when events are generated for debugging
+      if (events.length > 0) {
+        logAnalysisState(ctx.symbol, {
+          swingHigh: ctx.snapshot.swing.high,
+          swingLow: ctx.snapshot.swing.low,
+          swingTrend: ctx.snapshot.swing.trend,
+          internalHigh: ctx.snapshot.internal.high,
+          internalLow: ctx.snapshot.internal.low,
+          internalTrend: ctx.snapshot.internal.trend
+        }, ctx.currentPrice)
+      }
+
       emitBreakEvents(ctx, events, kafkaService)
       updateMonitorData(ctx)
     } catch (error: any) {
@@ -373,6 +389,16 @@ async function main() {
     kafka?: KafkaService | null
   ) => {
     if (!kafka || event.origin !== 'analysis') return
+
+    // CHoCH filter disabled - both BOS and CHoCH signals are now allowed
+    // To disable CHoCH trading again, uncomment this block:
+    // if (event.signal === 'CHoCH') {
+    //   console.log(
+    //     `[${ctx.symbol}] [skip-choch] ${event.structure.toUpperCase()} CHoCH @ ${event.price.toFixed(2)} - CHoCH signals disabled, only BOS allowed`
+    //   )
+    //   return
+    // }
+
     if (shouldDedupeEvent(ctx, event)) {
       console.log(
         `[${ctx.symbol}] [dedupe] Skip duplicate ${event.structure.toUpperCase()} ${event.signal} @ ${event.price.toFixed(
@@ -415,10 +441,14 @@ async function main() {
       .catch(err => console.error(`[${ctx.symbol}] Kafka recheck publish failed: ${err.message}`))
 
     console.log(
-      `[${ctx.symbol}]  ⇢ Queued RECHECK task (${kafkaConfig.recheckTopic}) for ${payload.symbol} ${payload.signal} @ ${payload.price.toFixed(
-        2
-      )}`
+      `[${ctx.symbol}]  ⇢ Queued RECHECK: ${payload.structure.toUpperCase()} ${payload.signal} ${payload.level} @ ${payload.price.toFixed(2)} | spot=${ctx.currentPrice.toFixed(2)} | formed=${formatDate(payload.formedTime)}`
     )
+
+    // Log signal to file for debugging
+    logSignalEvent(ctx.symbol, event, ctx.currentPrice, {
+      snapshot: ctx.snapshot,
+      lastCandle: ctx.candles[ctx.candles.length - 1]
+    })
   }
 
   const emitBreakEvents = (

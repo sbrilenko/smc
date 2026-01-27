@@ -5,8 +5,10 @@ export interface StrategyConfig {
   stopLossPercent: number // decimal
   breakEven?: {
     enabled: boolean
-    /** Шаг безубытка как decimal (0.006 = 0.6%) */
+    /** Шаг безубытка как decimal (0.006 = 0.6%) - используется если steps не задан */
     stepPercent: number
+    /** Явные пороги: [0.003, 0.006, 0.01, 0.012, 0.015] = 0.3%, 0.6%, 1%, 1.2%, 1.5% */
+    steps?: number[]
     /** Отступ в процентах от уровня */
     plusPercent?: number
     /** Отступ в абсолютном значении */
@@ -25,6 +27,8 @@ export interface StrategyRuntime {
   breakEvenActivated?: boolean
   virtualFill?: boolean
   trailStop?: number
+  lastExitSyncAttempt?: number
+  lastExitOrderCheck?: number
 }
 
 export interface StrategySnapshot {
@@ -72,16 +76,47 @@ export const StrategyEngine = {
     if (breakEvenEnabled && breakEven) {
       // Поддержка старого формата (profitPercent) и нового (stepPercent)
       const stepPercent = breakEven.stepPercent ?? breakEven.profitPercent ?? 0.006
+      const customSteps = breakEven.steps
 
-      if (stepPercent > 0) {
+      if (stepPercent > 0 || (customSteps && customSteps.length > 0)) {
         // Рассчитываем текущую прибыль в процентах
+        const referencePrice =
+          input.side === 'LONG'
+            ? runtime.peakPrice ?? input.currentPrice
+            : runtime.troughPrice ?? input.currentPrice
         const profitPercent =
           input.side === 'LONG'
-            ? (input.currentPrice - input.entryPrice) / input.entryPrice
-            : (input.entryPrice - input.currentPrice) / input.entryPrice
+            ? (referencePrice - input.entryPrice) / input.entryPrice
+            : (input.entryPrice - referencePrice) / input.entryPrice
 
-        // Рассчитываем достигнутый шаг (1, 2, 3...)
-        const achievedStep = Math.floor(profitPercent / stepPercent)
+        // Если заданы явные пороги - используем их, иначе формула
+        const getThreshold = (step: number): number => {
+          if (customSteps && customSteps.length > 0) {
+            // Явные пороги: [0.003, 0.006, 0.01, 0.012, 0.015, ...]
+            if (step <= customSteps.length) {
+              return customSteps[step - 1]
+            }
+            // За пределами массива: последний + шаг 0.3%
+            const lastStep = customSteps[customSteps.length - 1]
+            return lastStep + (step - customSteps.length) * 0.003
+          }
+          // Формула: 0.6%, 1%, 1.2%, 1.5%, 1.8%...
+          if (step === 1) return stepPercent
+          if (step === 2) return stepPercent + stepPercent * (2 / 3)
+          if (step === 3) return stepPercent * 2
+          return stepPercent * 2 + (step - 3) * (stepPercent / 2)
+        }
+
+        // Находим максимальный достигнутый шаг
+        let achievedStep = 0
+        for (let s = 1; s <= 100; s++) {
+          if (profitPercent >= getThreshold(s)) {
+            achievedStep = s
+          } else {
+            break
+          }
+        }
+
         const currentStep = runtime.breakEvenStep ?? 0
 
         // Обновляем шаг только если достигли нового уровня
@@ -93,11 +128,12 @@ export const StrategyEngine = {
 
         // Если достигнут хотя бы первый шаг - рассчитываем стоп
         if (activeStep >= 1) {
-          // Стоп на предыдущий уровень + plus
-          // Шаг 1 (+0.6%) → стоп на 0% + plus
-          // Шаг 2 (+1.2%) → стоп на 0.6% + plus
-          // Шаг 3 (+1.8%) → стоп на 1.2% + plus
-          const stopLevel = (activeStep - 1) * stepPercent
+          // Стоп равен достигнутому уровню + plus
+          // Шаг 1 (профит ≥ 0.6%) → стоп на 0.6% + plus
+          // Шаг 2 (профит ≥ 1.0%) → стоп на 1.0% + plus
+          // Шаг 3 (профит ≥ 1.2%) → стоп на 1.2% + plus
+          // Шаг 4 (профит ≥ 1.5%) → стоп на 1.5% + plus
+          const stopLevel = getThreshold(activeStep)
 
           let breakEvenStop: number
           if (breakEven.plusAbsolute !== undefined) {

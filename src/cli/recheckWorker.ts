@@ -6,6 +6,7 @@ import { BinanceClient } from '../data/binance.js'
 import { OrderDecisionMessage, RecheckTaskMessage } from '../types/kafka.js'
 import { TelegramService } from '../integrations/telegramService.js'
 import { registerProcessHandlers, startHeartbeat } from '../utils/runtime.js'
+import { logSignal } from '../utils/signalLogger.js'
 
 const WAIT_MS = 3000
 let consumerHandle: ReturnType<KafkaService['createConsumer']> | null = null
@@ -66,7 +67,8 @@ async function main() {
         return
       }
 
-      const taskLog = `[${new Date().toISOString().slice(11, 19)}] Recheck task: ${task.symbol} ${task.interval} ${task.signal} @ ${task.price.toFixed(
+      const structureLabel = task.structure ? task.structure.toUpperCase() : 'UNKNOWN'
+      const taskLog = `[${new Date().toISOString().slice(11, 19)}] Recheck task: ${task.symbol} ${task.interval} ${structureLabel} ${task.signal} @ ${task.price.toFixed(
         2
       )} (waiting 3s...)`
       console.log(taskLog)
@@ -87,6 +89,7 @@ async function main() {
           recheckPrice: spot,
           signal: task.signal,
           level: task.level,
+          structure: task.structure || 'swing',
           decidedAt: Date.now()
         }
         await producer.send({
@@ -105,11 +108,30 @@ async function main() {
         console.log(resultLog)
         notifyTelegram(resultLog)
         if (direction !== 'none') {
-          const orderLog = `     ⚙ ORDER REQUIRED (${kafkaConfig.orderTopic}): ${direction.toUpperCase()} ${task.symbol} (event ${task.signal} @ ${task.price.toFixed(
+          const orderLog = `     ⚙ ORDER REQUIRED (${kafkaConfig.orderTopic}): ${direction.toUpperCase()} ${task.symbol} (${structureLabel} ${task.signal} @ ${task.price.toFixed(
             2
           )}, recheck ${spot.toFixed(2)})`
           console.log(orderLog)
           notifyTelegram(orderLog)
+
+          // Log order decision for debugging
+          logSignal({
+            timestamp: new Date().toISOString(),
+            symbol: task.symbol,
+            structure: task.structure,
+            signal: task.signal,
+            level: task.level,
+            price: task.price,
+            formedTime: new Date(task.formedTime).toISOString(),
+            currentSpot: spot,
+            origin: 'analysis',
+            extra: {
+              type: 'order_decision',
+              direction,
+              originPrice: task.originPrice,
+              taskCurrentSpot: task.currentSpot
+            }
+          })
         } else {
           const noOrderLog = '     No order: condition not satisfied'
           console.log(noOrderLog)
@@ -122,17 +144,33 @@ async function main() {
   })
 }
 
+// Max allowed deviation from breakout level (default 2%)
+const MAX_DEVIATION_PERCENT = Number(process.env.RECHECK_MAX_DEVIATION || '2') / 100
+
 function decideOrder(task: RecheckTaskMessage, spot: number): 'buy' | 'sell' | 'none' {
-  const momentumReference = task.currentSpot ?? task.price
+  // Debug: log all price references
+  console.log(
+    `[recheck] ${task.symbol} prices: level=${task.price.toFixed(2)}, currentSpot=${task.currentSpot?.toFixed(2) ?? 'N/A'}, recheckSpot=${spot.toFixed(2)}`
+  )
+
+  // Check if price moved too far from breakout level
+  const deviation = Math.abs(spot - task.price) / task.price
+  if (deviation > MAX_DEVIATION_PERCENT) {
+    console.log(
+      `[recheck] ${task.symbol} skip: price deviated ${(deviation * 100).toFixed(2)}% from level ${task.price.toFixed(2)} (max ${MAX_DEVIATION_PERCENT * 100}%)`
+    )
+    return 'none'
+  }
+
+  // For BUY: price must be above breakout level
+  // For SELL: price must be below breakout level
   if (task.level === 'high') {
     const passesBreak = spot > task.price
-    const rising = spot >= momentumReference
-    return passesBreak && rising ? 'buy' : 'none'
+    return passesBreak ? 'buy' : 'none'
   }
   if (task.level === 'low') {
     const passesBreak = spot < task.price
-    const falling = spot <= momentumReference
-    return passesBreak && falling ? 'sell' : 'none'
+    return passesBreak ? 'sell' : 'none'
   }
   return 'none'
 }

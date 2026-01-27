@@ -27,7 +27,7 @@ const DEFAULT_PROFIT_PERCENT =
   Number(process.env.MIN_PROFIT_GUARD_PERCENT || '1') / 100
 const DEFAULT_MIN_PROFIT_USD = Number(process.env.MIN_PROFIT_GUARD_AMOUNT || '0.1')
 const FEE_BUFFER = Number(process.env.MIN_PROFIT_GUARD_FEE || '0.001')
-const SPOT_FALLBACK_MIN = Number(process.env.MIN_PROFIT_SPOT_MIN || '50')
+const SPOT_FALLBACK_MIN = Number(process.env.MIN_PROFIT_SPOT_MIN || '100')
 const DEFAULT_FEE_RATE = Number(process.env.MIN_PROFIT_FEE_RATE || '0.001')
 
 function parseAmountDescriptor(source: string): AmountDescriptor {

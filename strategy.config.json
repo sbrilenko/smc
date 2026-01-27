@@ -1,0 +1,19 @@
+{
+  "active": "classic",
+  "strategies": {
+    "classic": {
+      "description": "Original logic - no changes"
+    },
+    "retest": {
+      "description": "Entry after pullback, reversal protection",
+      "params": {
+        "pullbackPercent": 0.3,
+        "minTradeLifetimeSec": 30,
+        "minStopDistancePercent": 0.8,
+        "maxStopDistancePercent": 2.5,
+        "signalExpirationSec": 300,
+        "useLimitOrders": false
+      }
+    }
+  }
+}

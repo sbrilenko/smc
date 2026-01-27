@@ -9,28 +9,30 @@ datasource db {
 }
 
 model PositionState {
-  id                String                @id @default(uuid())
-  userRef           String
-  symbol            String
-  interval          String
-  side              PositionSide          @default(LONG)
-  tradingMode       TradingMode           @default(spot)
-  entryPrice        Decimal               @db.Decimal(24, 12)
-  positionSize      Decimal               @db.Decimal(24, 12)
-  status            PositionStatus        @default(ACTIVE)
-  exitPrice         Decimal?              @db.Decimal(24, 12)
-  quantityRealized  Decimal?              @db.Decimal(24, 12)
-  entryOrderPayload Json?
-  exitOrderPayload  Json?
-  strategyConfig    Json
-  currentTakeProfit Decimal?              @db.Decimal(24, 12)
-  currentStopLoss   Decimal?              @db.Decimal(24, 12)
-  trailingDistance  Decimal?              @db.Decimal(24, 12)
-  lastActionType    ProtectionActionType? @default(ATTACH)
-  version           Int                   @default(0)
-  notes             String?
-  createdAt         DateTime              @default(now())
-  updatedAt         DateTime              @updatedAt
+  id                 String                @id @default(uuid())
+  userRef            String
+  symbol             String
+  interval           String
+  side               PositionSide          @default(LONG)
+  tradingMode        TradingMode           @default(spot)
+  entryPrice         Decimal               @db.Decimal(24, 12)
+  positionSize       Decimal               @db.Decimal(24, 12)
+  status             PositionStatus        @default(ACTIVE)
+  exitPrice          Decimal?              @db.Decimal(24, 12)
+  quantityRealized   Decimal?              @db.Decimal(24, 12)
+  entryOrderPayload  Json?
+  exitOrderPayload   Json?
+  strategyConfig     Json
+  currentTakeProfit  Decimal?              @db.Decimal(24, 12)
+  currentStopLoss    Decimal?              @db.Decimal(24, 12)
+  trailingDistance   Decimal?              @db.Decimal(24, 12)
+  activeExitOrderId  String?               // ID of active TP/SL order on exchange
+  activeExitPrice    Decimal?              @db.Decimal(24, 12) // Price of active exit order
+  lastActionType     ProtectionActionType? @default(ATTACH)
+  version            Int                   @default(0)
+  notes              String?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
 
   actions ProtectionActionLog[]
 }

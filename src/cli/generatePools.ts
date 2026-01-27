@@ -164,14 +164,34 @@ function filterSymbols(
   monitoring: string[]
 ) {
   const excludedPrefixes = ['BN', 'WB', 'ST']
+  // Исключаем стейблкоины и фиатные пары
+  const stablecoins = [
+    'USDC', 'FDUSD', 'TUSD', 'BUSD', 'DAI', 'USDP', 'USDD', 'PYUSD', 'EURC', 'EUR',
+    'PAXG', 'AEUR', 'UST', 'USTC', 'EURI', 'GBP', 'AUD', 'BRL', 'TRY', 'RUB', 'UAH',
+    'BIDR', 'IDRT', 'VAI', 'USDJ', 'GUSD', 'FRAX', 'LUSD', 'CEUR', 'CUSD', 'USDN',
+    'SUSD', 'HUSD', 'RSR', 'USDK', 'TRIBE', 'BKRW', 'NGN', 'PAX', 'USD1', 'WLFI'
+  ]
+  // Топ монеты - пропускают фильтры волатильности
+  const topCoinsWhitelist = [
+    'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'XRPUSDT', 'SOLUSDT',
+    'ADAUSDT', 'DOGEUSDT', 'TRXUSDT', 'AVAXUSDT', 'LINKUSDT',
+    'DOTUSDT', 'MATICUSDT', 'LTCUSDT', 'SHIBUSDT', 'ATOMUSDT'
+  ]
   const tickerMap = new Map(ticker.map(t => [t.symbol, t]))
   const filtered: Array<{ symbol: string; volume: number }> = []
   const monitoringSet = new Set(monitoring)
+  const stablecoinSet = new Set(stablecoins)
+  const whitelistSet = new Set(topCoinsWhitelist)
 
   for (const symbol of exchangeSymbols) {
     if (symbol.status !== 'TRADING') continue
     if (symbol.quoteAsset !== 'USDT') continue
     const upperSymbol = symbol.symbol.toUpperCase()
+    // Исключаем токены с не-ASCII символами (китайские и т.п.)
+    if (!/^[A-Z0-9]+$/.test(upperSymbol)) continue
+    // Получаем base asset (убираем USDT в конце)
+    const baseAsset = upperSymbol.replace(/USDT$/, '')
+    if (stablecoinSet.has(baseAsset)) continue
     if (blacklist.includes(upperSymbol)) continue
     if (monitoringSet.has(upperSymbol)) continue
     if (excludedPrefixes.some(prefix => upperSymbol.startsWith(prefix))) continue
@@ -182,18 +202,23 @@ function filterSymbols(
     if (!t) continue
     const volume = parseFloat(t.quoteVolume)
     if (!Number.isFinite(volume) || volume <= 0) continue
-    const changePercent = Math.abs(parseFloat(t.priceChangePercent))
-    if (Number.isFinite(changePercent) && changePercent < minChangePercent) continue
-    const high = parseFloat(t.highPrice)
-    const low = parseFloat(t.lowPrice)
-    if (
-      Number.isFinite(high) &&
-      Number.isFinite(low) &&
-      high > 0 &&
-      low >= 0 &&
-      ((high - low) / high) * 100 < minRangePercent
-    ) {
-      continue
+
+    // Топ монеты пропускают фильтры волатильности
+    const isWhitelisted = whitelistSet.has(upperSymbol)
+    if (!isWhitelisted) {
+      const changePercent = Math.abs(parseFloat(t.priceChangePercent))
+      if (Number.isFinite(changePercent) && changePercent < minChangePercent) continue
+      const high = parseFloat(t.highPrice)
+      const low = parseFloat(t.lowPrice)
+      if (
+        Number.isFinite(high) &&
+        Number.isFinite(low) &&
+        high > 0 &&
+        low >= 0 &&
+        ((high - low) / high) * 100 < minRangePercent
+      ) {
+        continue
+      }
     }
     filtered.push({ symbol: symbol.symbol, volume })
   }

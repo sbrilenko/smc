@@ -10,7 +10,8 @@ import { BinanceClient } from '../data/binance.js'
 import { TelegramService } from '../integrations/telegramService.js'
 import { registerProcessHandlers, startHeartbeat } from '../utils/runtime.js'
 import { loadMultiUserConfig, UserTradingProfile } from '../config/multiUser.js'
-import { BinanceOrderResponse } from '../integrations/binanceGateway.js'
+import { BinanceOrderQueryResponse, BinanceOrderResponse } from '../integrations/binanceGateway.js'
+import { BinanceUserDataStream } from '../data/binanceUserStream.js'
 import { evaluateMinProfitGuard } from '../services/minProfitGuard.js'
 
 const POLL_INTERVAL = Number(process.env.PROTECTION_POLL_INTERVAL || 15000)
@@ -18,6 +19,7 @@ const HOLD_NOTIFY_INTERVAL = Number(process.env.PROTECTION_HOLD_NOTIFY_INTERVAL 
 const FUTURES_SYNC_INTERVAL = Number(process.env.FUTURES_SYNC_INTERVAL || 60000)
 const SPOT_DUST_REPORT_MIN = Number(process.env.SPOT_DUST_REPORT_MIN || '0.1')
 const SPOT_DUST_NOTIFY = process.env.SPOT_DUST_NOTIFY === 'true'
+const ENTRY_MAX_DEVIATION = Number(process.env.ENTRY_MAX_DEVIATION || '3') / 100
 
 type TradingModeType = 'spot' | 'futures'
 
@@ -43,6 +45,30 @@ function notifyTelegram(message: string, chatId?: string) {
   )
 }
 
+function notifyTelegramTagged(user: ManagedUser, message: string) {
+  if (!TelegramService.isEnabled()) return
+  if (!user.profile.telegramId) {
+    notifyTelegram(message)
+    return
+  }
+  const mention = `<a href="tg://user?id=${user.profile.telegramId}">${user.profile.id}</a>`
+  TelegramService.sendMessage(`${mention} ${message}`, {
+    chatIds: [user.profile.telegramId],
+    parseMode: 'HTML'
+  }).catch(err => console.error(`Telegram notify failed: ${err.message}`))
+}
+
+function isVirtualEntry(payload: unknown) {
+  const entry = (payload ?? {}) as any
+  if (entry.virtual === true || entry.response?.virtual === true) return true
+  if (typeof entry.orderId === 'string' && entry.orderId.startsWith('virtual')) return true
+  if (typeof entry.response?.orderId === 'string' && entry.response.orderId.startsWith('virtual')) {
+    return true
+  }
+  if (entry.origin === 'spot-sync' || entry.origin === 'futures-sync') return true
+  return false
+}
+
 class PriceFeed {
   private client = new BinanceClient()
   private cache = new Map<string, { price: number; timestamp: number }>()
@@ -66,6 +92,18 @@ class ProtectionWorker {
   private consumer = this.kafka ? this.kafka.createConsumer('smc-protection-worker') : null
   private userServices = new Map<string, ManagedUser>()
   private positions = new Map<string, ManagedPosition>()
+  private userStreams = new Map<string, BinanceUserDataStream>()
+  private pendingStopLoss = new Map<
+    string,
+    {
+      userId: string
+      symbol: string
+      stopPrice: number
+      quantity: number
+      baseAsset: string
+      lastAttempt?: number
+    }
+  >()
   private priceFeed = new PriceFeed()
   private priceLoopHandle?: NodeJS.Timeout
   private futuresSyncHandle?: NodeJS.Timeout
@@ -82,7 +120,9 @@ class ProtectionWorker {
     }
 
     this.bootstrapUsers()
+    await this.syncBinanceTime()
     await this.bootstrapPositions()
+    this.startUserStreams()
     await this.startConsumer()
     this.startPriceLoop()
     this.startHeartbeat()
@@ -115,6 +155,153 @@ class ProtectionWorker {
         `[init] user ${profile.id} | telegram=${profile.telegramId} | trading=${profile.trading} | SL=${profile.SL} TP=${profile.TP}`
       )
     })
+  }
+
+  private async syncBinanceTime() {
+    for (const [, managed] of this.userServices) {
+      const orderService = managed.orderServices.get(managed.profile.trading)
+      if (orderService?.isLiveTrading()) {
+        try {
+          // Force sync on startup to ensure fresh offset
+          await orderService.syncTime(true)
+          return
+        } catch (err: any) {
+          console.error(`[Protection] Failed to sync Binance time: ${err.message}`)
+        }
+      }
+    }
+    console.warn('[Protection] No live trading user to sync time with')
+  }
+
+  private startUserStreams() {
+    for (const [userId, managed] of this.userServices.entries()) {
+      if (managed.profile.trading !== 'spot') continue
+      const orderService = this.getOrderServiceForMode(managed, 'spot')
+      if (!orderService.isLiveTrading()) continue
+      if (this.userStreams.has(userId)) continue
+      const stream = orderService.startUserDataStream(payload =>
+        this.handleUserStreamEvent(managed, payload)
+      )
+      if (stream) {
+        this.userStreams.set(userId, stream)
+      }
+    }
+  }
+
+  private async handleUserStreamEvent(user: ManagedUser, payload: any) {
+    if (!payload || payload.e !== 'outboundAccountPosition') return
+    const balances = payload.B || []
+    if (!Array.isArray(balances) || balances.length === 0) return
+    const now = Date.now()
+    for (const entry of balances) {
+      const asset = entry.a
+      const free = Number(entry.f || 0)
+      const locked = Number(entry.l || 0)
+      if (!asset || !Number.isFinite(free) || free <= 0) continue
+      for (const [positionId, pending] of this.pendingStopLoss.entries()) {
+        if (pending.userId !== user.profile.id || pending.baseAsset !== asset) continue
+        if (pending.lastAttempt && now - pending.lastAttempt < 2000) continue
+        pending.lastAttempt = now
+        await this.tryPlacePendingStopLoss(positionId, pending, free)
+      }
+      await this.checkSpotBalanceClosure(user, asset, free, locked)
+    }
+  }
+
+  private async checkSpotBalanceClosure(
+    user: ManagedUser,
+    asset: string,
+    free: number,
+    locked: number
+  ) {
+    const dustThreshold = Number(process.env.SPOT_SYNC_DUST || '0.0001')
+    if (free + locked > dustThreshold) return
+    for (const [positionId, managed] of this.positions.entries()) {
+      if (managed.record.userRef !== user.profile.id) continue
+      if (managed.record.tradingMode !== 'spot') continue
+      const { baseAsset } = resolveSymbolParts(managed.record.symbol)
+      if (baseAsset !== asset) continue
+      const orderService = this.getOrderServiceForMode(managed.user, 'spot')
+      if (!orderService.isLiveTrading()) continue
+      const openOrders = await orderService.getOpenOrders(managed.record.symbol)
+      if (openOrders === null) continue
+      if (openOrders.length > 0) continue
+      await this.closePosition(managed, 'External close detected (spot balance)', undefined, {
+        skipExchange: true
+      })
+      this.pendingStopLoss.delete(positionId)
+      return
+    }
+  }
+
+  private async tryPlacePendingStopLoss(
+    positionId: string,
+    pending: {
+      userId: string
+      symbol: string
+      stopPrice: number
+      quantity: number
+      baseAsset: string
+      lastAttempt?: number
+    },
+    freeBalance: number
+  ) {
+    const managed = this.positions.get(positionId)
+    if (!managed) {
+      this.pendingStopLoss.delete(positionId)
+      return
+    }
+    const orderService = this.getOrderServiceForMode(managed.user, managed.record.tradingMode as TradingModeType)
+    const slQuantity = Math.min(pending.quantity, freeBalance)
+    if (!Number.isFinite(slQuantity) || slQuantity <= 0) {
+      return
+    }
+    const slOrder = await orderService.placeStopLossOrder(
+      pending.symbol,
+      slQuantity,
+      pending.stopPrice
+    )
+    if (!slOrder || !slOrder.orderId) {
+      return
+    }
+
+    const updated = await this.runWithPrisma(client =>
+      client.positionState.update({
+        where: { id: managed.record.id },
+        data: {
+          activeExitOrderId: String(slOrder.orderId),
+          activeExitPrice: new Prisma.Decimal(pending.stopPrice)
+        }
+      })
+    )
+    this.positions.set(managed.record.id, { record: updated, user: managed.user })
+    this.pendingStopLoss.delete(positionId)
+    console.log(
+      `[Protection] ${managed.user.profile.id} placed SL after balance update for ${pending.symbol} @ ${pending.stopPrice.toFixed(
+        4
+      )} orderId=${slOrder.orderId}`
+    )
+  }
+
+  private addPendingStopLoss(
+    positionId: string,
+    userId: string,
+    symbol: string,
+    stopPrice: number,
+    quantity: number
+  ) {
+    if (this.pendingStopLoss.has(positionId)) return
+    const { baseAsset } = resolveSymbolParts(symbol)
+    this.pendingStopLoss.set(positionId, {
+      userId,
+      symbol,
+      stopPrice,
+      quantity,
+      baseAsset
+    })
+    console.warn(
+      `[Protection] ${userId} pending SL for ${symbol} @ ${stopPrice.toFixed(4)} (waiting balance update)`
+    )
   }
 
   private async bootstrapPositions() {
@@ -201,7 +388,9 @@ class ProtectionWorker {
           const decision: OrderDecisionMessage = JSON.parse(message.value.toString())
           await this.handleOrderDecision(decision)
         } catch (error: any) {
-          console.error(`Protection worker failed to process order decision: ${error.message}`)
+          const binanceError = error?.response?.data
+          const details = binanceError ? JSON.stringify(binanceError) : error.message
+          console.error(`Protection worker failed to process order decision: ${details}`)
         }
       }
     })
@@ -253,6 +442,7 @@ class ProtectionWorker {
 
   private async syncFuturesPositions() {
     for (const [, managed] of this.userServices) {
+      if (managed.profile.trading !== 'futures') continue
       const orderService = this.getOrderServiceForMode(managed, 'futures')
       let remotePositions: any[] = []
       try {
@@ -486,6 +676,24 @@ class ProtectionWorker {
       return
     }
 
+    // Second safety layer: check if current price deviated too far from signal level
+    const currentSpot = await this.safeCurrentPrice(decision.symbol)
+    if (currentSpot && decision.eventPrice > 0) {
+      const deviation = Math.abs(currentSpot - decision.eventPrice) / decision.eventPrice
+      if (deviation > ENTRY_MAX_DEVIATION) {
+        const deviationPercent = (deviation * 100).toFixed(2)
+        const maxPercent = (ENTRY_MAX_DEVIATION * 100).toFixed(1)
+        console.log(
+          `[open-skip] ${user.profile.id} ${decision.symbol}: spot ${currentSpot.toFixed(4)} deviated ${deviationPercent}% from signal ${decision.eventPrice.toFixed(4)} (max ${maxPercent}%)`
+        )
+        notifyTelegram(
+          `[Protection] ${user.profile.id} skip ${decision.symbol}: price deviated ${deviationPercent}% from signal level (max ${maxPercent}%)`,
+          user.profile.telegramId
+        )
+        return
+      }
+    }
+
     const strategyConfig = buildStrategyConfig(user.profile)
     const orderService = this.getOrderServiceForMode(user, user.profile.trading as TradingModeType)
     const balanceDetail = await orderService.getQuoteBalanceDetail(decision.symbol)
@@ -554,14 +762,20 @@ class ProtectionWorker {
     const entryPayload = {
       requestedSide: side,
       symbol: decision.symbol,
-        virtual: orderResult.isVirtual ?? false,
+      virtual: orderResult.isVirtual ?? false,
       error: orderResult.error,
       response: order,
       orderId: order.orderId,
       decidedAt: decision.decidedAt,
-      spotAtDecision: decision.recheckPrice
+      spotAtDecision: decision.recheckPrice,
+      // Debug info for signal analysis
+      signalPrice: decision.eventPrice,
+      signalLevel: decision.level,
+      signalType: decision.signal,
+      signalStructure: decision.structure || 'swing'
     } as unknown as Prisma.InputJsonValue
 
+    const structureLabel = decision.structure ? decision.structure.toUpperCase() : 'SWING'
     const record = await this.runWithPrisma(client =>
       client.positionState.create({
         data: {
@@ -577,28 +791,72 @@ class ProtectionWorker {
           currentTakeProfit: new decimal(takeProfit),
           currentStopLoss: new decimal(stopLoss),
           entryOrderPayload: entryPayload,
-          notes: `Signal ${decision.signal}`
+          notes: `${structureLabel} ${decision.signal} @ ${decision.eventPrice.toFixed(2)}`
         }
       })
     )
 
     this.positions.set(record.id, { record, user })
 
-    notifyTelegram(
-      `[Protection] ${user.profile.id} opened ${decision.symbol} ${side} @ ${entryPrice.toFixed(
-        4
-      )} | qty=${executedQtyNet.toFixed(6)} | balance=${balanceDetail.free.toFixed(2)} ${
-        balanceDetail.asset
-      }`,
-      user.profile.telegramId
+    // Place initial stop loss order on exchange for protection
+    // Use user's SL setting from profile (e.g. "1%" -> 0.01)
+    const userSlPercent = parsePercent(user.profile.SL)
+    const initialSlPrice = entryPrice * (1 - userSlPercent)
+    let slQuantity = executedQtyNet
+    if (user.profile.trading === 'spot' && orderService.isLiveTrading()) {
+      const availableBase = await orderService.getBaseAssetBalance(decision.symbol)
+      if (Number.isFinite(availableBase) && availableBase > 0) {
+        slQuantity = Math.min(executedQtyNet, availableBase)
+        if (slQuantity + 1e-10 < executedQtyNet) {
+          console.warn(
+            `[Protection] ${user.profile.id} SL qty clamped ${decision.symbol}: executed=${executedQtyNet.toFixed(
+              6
+            )} available=${availableBase.toFixed(6)}`
+          )
+        }
+      }
+    }
+    const slOrder = await orderService.placeStopLossOrder(
+      decision.symbol,
+      slQuantity,
+      initialSlPrice
     )
+
+    let updatedRecord = record
+    if (slOrder && slOrder.orderId) {
+      updatedRecord = await this.runWithPrisma(client =>
+        client.positionState.update({
+          where: { id: record.id },
+          data: {
+            activeExitOrderId: String(slOrder.orderId),
+            activeExitPrice: new decimal(initialSlPrice)
+          }
+        })
+      )
+      this.positions.set(record.id, { record: updatedRecord, user })
+      console.log(
+        `[Protection] ${user.profile.id} placed SL order for ${decision.symbol} @ ${initialSlPrice.toFixed(4)} orderId=${slOrder.orderId}`
+      )
+    } else if (orderService.isLiveTrading() && user.profile.trading === 'spot') {
+      this.addPendingStopLoss(record.id, user.profile.id, decision.symbol, initialSlPrice, executedQtyNet)
+    }
+
+    const openedMessage = `[Protection] ${user.profile.id} opened ${decision.symbol} ${side} @ ${entryPrice.toFixed(
+      4
+    )} | qty=${executedQtyNet.toFixed(6)} | SL=${initialSlPrice.toFixed(4)} | balance=${balanceDetail.free.toFixed(2)} ${
+      balanceDetail.asset
+    }`
+    // For live users: only notify real orders. For virtual users: notify all. Always tag.
+    if (!orderService.isLiveTrading() || !orderResult.isVirtual) {
+      notifyTelegramTagged(user, openedMessage)
+    }
     await this.emitProtectionEvent({
       userId: user.profile.id,
       positionId: record.id,
       symbol: decision.symbol,
       side,
       action: 'OPEN',
-      payload: { entryPrice, quantity: executedQtyNet },
+      payload: { entryPrice, quantity: executedQtyNet, initialSlPrice, slOrderId: slOrder?.orderId },
       timestamp: Date.now()
     })
   }
@@ -607,7 +865,7 @@ class ProtectionWorker {
     position: ManagedPosition,
     reason: string,
     exitPrice?: number,
-    options?: { skipExchange?: boolean }
+    options?: { skipExchange?: boolean; exitOrder?: BinanceOrderQueryResponse | null }
   ): Promise<PositionStateWithJson | null> {
     const entryPayload = (position.record.entryOrderPayload ?? {}) as any
     const entryOrderId = entryPayload?.orderId ?? entryPayload?.response?.orderId
@@ -622,7 +880,42 @@ class ProtectionWorker {
     let exitOrderPayload: Prisma.InputJsonValue | undefined
     const mode = position.record.tradingMode as TradingModeType
     const orderService = this.getOrderServiceForMode(position.user, mode)
+
+    const activeExitOrderId = position.record.activeExitOrderId
+
     if (!skipExchange) {
+      // Cancel existing stop-loss order BEFORE closing to unlock the asset balance
+      if (activeExitOrderId) {
+        // First check if the exit order has already been filled
+        const exitOrder = await orderService.fetchOrder(position.record.symbol, activeExitOrderId)
+        if (exitOrder && exitOrder.status && exitOrder.status.toUpperCase() === 'FILLED') {
+          const executed = Number(exitOrder.executedQty || 0)
+          const quoteQty = Number(exitOrder.cummulativeQuoteQty || 0)
+          const exitPriceFromOrder = executed > 0 && quoteQty > 0 ? quoteQty / executed : exitPrice
+          console.log(
+            `[Protection] ${position.user.profile.id} exit order ${activeExitOrderId} already FILLED for ${position.record.symbol}`
+          )
+          return await this.closePosition(position, `${reason} (exit order filled)`, exitPriceFromOrder, {
+            skipExchange: true,
+            exitOrder
+          })
+        }
+
+        const cancelled = await orderService.cancelOrder(position.record.symbol, activeExitOrderId).catch(err => {
+          console.warn(
+            `[Protection] Failed to cancel exit order ${activeExitOrderId}: ${err.message}`
+          )
+          return false
+        })
+        if (cancelled) {
+          console.log(
+            `[Protection] ${position.user.profile.id} cancelled SL order ${activeExitOrderId} for ${position.record.symbol} before close`
+          )
+          // Wait a bit for the balance to be unlocked on Binance
+          await new Promise(resolve => setTimeout(resolve, 500))
+        }
+      }
+
       try {
         const qty = Number(position.record.positionSize)
         if (qty > 0) {
@@ -636,14 +929,11 @@ class ProtectionWorker {
             position.record.symbol,
             orderResponse
           )
-          const netExecuted = orderService.netQuantityFromOrder(
-            responseForPayload,
-            position.record.symbol
-          )
-          executedQty =
-            netExecuted > 0 ? netExecuted : Number(responseForPayload.executedQty || qty) || qty
-          if (!resolvedExit) {
-            resolvedExit = deriveAveragePrice(responseForPayload, qty)
+          executedQty = Number(responseForPayload.executedQty || qty) || qty
+          // Always prefer actual fill price over passed-in exit price
+          const fillPrice = deriveAveragePrice(responseForPayload, qty)
+          if (fillPrice) {
+            resolvedExit = fillPrice
           }
           const responseOrderId =
             responseForPayload.orderId !== undefined && responseForPayload.orderId !== null
@@ -661,20 +951,64 @@ class ProtectionWorker {
         }
       } catch (error: any) {
         const message = error?.message || 'Unknown close error'
-        if (this.isBalanceMissingError(error)) {
+        if (this.isBalanceMissingError(error) || this.isNotionalError(error) || this.isInvalidQuantityError(error)) {
+          const detail = this.isNotionalError(error)
+            ? 'notional too small'
+            : this.isInvalidQuantityError(error)
+              ? 'invalid quantity'
+              : 'balance missing on exchange'
           console.warn(
-            `[Protection] ${position.user.profile.id} ${position.record.symbol} close skipped: balance missing on exchange.`
+            `[Protection] ${position.user.profile.id} ${position.record.symbol} close blocked: ${detail}.`
           )
-          const fallbackExit =
-            resolvedExit ??
-            (await this.safeCurrentPrice(position.record.symbol)) ??
-            Number(position.record.entryPrice)
-          return await this.closePosition(
-            position,
-            `${reason} (balance missing)`,
-            fallbackExit,
-            { skipExchange: true }
-          )
+          if (
+            position.record.tradingMode === 'spot' &&
+            orderService.isLiveTrading() &&
+            (this.isNotionalError(error) || this.isInvalidQuantityError(error))
+          ) {
+            const dustThreshold = Number(process.env.SPOT_SYNC_DUST || '0.0001')
+            const minNotional = Number(process.env.SPOT_SYNC_MIN_NOTIONAL || '5')
+            const balanceDetail = await orderService.getBaseAssetBalanceDetail(position.record.symbol)
+            const totalBalance = balanceDetail.free + balanceDetail.locked
+            const price = await this.safeCurrentPrice(position.record.symbol)
+            const notional = price ? price * totalBalance : 0
+            const openOrders = await orderService.getOpenOrders(position.record.symbol)
+            if (openOrders === null) {
+              return null
+            }
+            const noOpenOrders = !openOrders || openOrders.length === 0
+            // Check if our tracked SL order still exists on exchange
+            const trackedSlOrderId = position.record.activeExitOrderId
+            const slOrderExists = trackedSlOrderId && openOrders.some(o => String(o.orderId) === trackedSlOrderId)
+            if (slOrderExists) {
+              // SL order is still on exchange, don't treat as dust
+              console.log(
+                `[Protection] ${position.user.profile.id} ${position.record.symbol} close blocked but SL order ${trackedSlOrderId} still active`
+              )
+              return null
+            }
+            if (
+              (totalBalance <= dustThreshold && noOpenOrders) ||
+              (notional > 0 && notional < minNotional && noOpenOrders)
+            ) {
+              const fallbackExit =
+                resolvedExit ??
+                price ??
+                Number(position.record.entryPrice)
+              return await this.closePosition(
+                position,
+                `${reason} (external close: dust)`,
+                fallbackExit,
+                { skipExchange: true }
+              )
+            }
+          }
+          if (this.shouldSendHoldNotice(position.record.id, detail)) {
+            notifyTelegram(
+              `[Protection] ${position.user.profile.id} close blocked ${position.record.symbol}: ${detail}. Position remains ACTIVE.`,
+              position.user.profile.telegramId
+            )
+          }
+          return null
         }
         console.error(`Failed to close position on exchange: ${message}`)
         notifyTelegram(
@@ -687,14 +1021,30 @@ class ProtectionWorker {
       if (!resolvedExit) {
         resolvedExit = Number(position.record.entryPrice)
       }
-      exitOrderPayload = {
-        symbol: position.record.symbol,
-        requestedQty: Number(position.record.positionSize),
-        virtual: true,
-        reason,
-        skippedExchange: true,
-        timestamp: Date.now()
-      } as unknown as Prisma.InputJsonValue
+      if (options?.exitOrder) {
+        const exitOrder = options.exitOrder
+        executedQty = Number(exitOrder.executedQty || executedQty) || executedQty
+        resolvedExit = deriveAveragePrice(exitOrder, executedQty) ?? resolvedExit
+        exitOrderPayload = {
+          symbol: position.record.symbol,
+          requestedQty: Number(position.record.positionSize),
+          response: exitOrder,
+          orderId: exitOrder.orderId ? String(exitOrder.orderId) : undefined,
+          virtual: false,
+          reason,
+          skippedExchange: true,
+          timestamp: Date.now()
+        } as unknown as Prisma.InputJsonValue
+      } else {
+        exitOrderPayload = {
+          symbol: position.record.symbol,
+          requestedQty: Number(position.record.positionSize),
+          virtual: true,
+          reason,
+          skippedExchange: true,
+          timestamp: Date.now()
+        } as unknown as Prisma.InputJsonValue
+      }
     }
 
     const updateData: Prisma.PositionStateUpdateInput = {
@@ -719,28 +1069,40 @@ class ProtectionWorker {
     )
 
     this.positions.delete(position.record.id)
+    this.pendingStopLoss.delete(position.record.id)
     this.holdNotifications.delete(position.record.id)
     let pnlDetail = ''
     if (resolvedExit !== undefined) {
+      const entryPriceForPnl =
+        deriveAveragePrice(entryPayload?.response, Number(position.record.positionSize)) ??
+        Number(position.record.entryPrice)
+      const entryQtyForPnl = Number(entryPayload?.response?.executedQty || 0)
+      const pnlQty =
+        Number.isFinite(executedQty) && executedQty > 0
+          ? executedQty
+          : entryQtyForPnl > 0
+            ? entryQtyForPnl
+            : Number(position.record.positionSize)
       const pnlValue = calculatePnl(
         position.record.side,
-        Number(position.record.entryPrice),
+        entryPriceForPnl,
         resolvedExit,
-        executedQty
+        pnlQty
       )
-      pnlDetail = ` | PnL=${pnlValue >= 0 ? '+' : ''}${pnlValue.toFixed(4)} (${executedQty.toFixed(
+      pnlDetail = ` | PnL=${pnlValue >= 0 ? '+' : ''}${pnlValue.toFixed(4)} (${pnlQty.toFixed(
         6
-      )} × (${resolvedExit.toFixed(4)} - ${Number(position.record.entryPrice).toFixed(4)}) × ${
+      )} × (${resolvedExit.toFixed(4)} - ${entryPriceForPnl.toFixed(4)}) × ${
         position.record.side === PositionSide.LONG ? 'LONG' : 'SHORT'
       })`
     }
 
     const priceText = resolvedExit !== undefined ? ` @ ${resolvedExit.toFixed(4)}` : ''
 
-    notifyTelegram(
-      `[Protection] ${position.user.profile.id} closed ${position.record.symbol} (${position.record.side}) reason=${reason}${priceText}${pnlDetail}`,
-      position.user.profile.telegramId
-    )
+    const closedMessage = `[Protection] ${position.user.profile.id} closed ${position.record.symbol} (${position.record.side}) reason=${reason}${priceText}${pnlDetail}`
+    // For live users: only notify real positions. For virtual users: notify all. Always tag.
+    if (!orderService.isLiveTrading() || !entryMarkedVirtual) {
+      notifyTelegramTagged(position.user, closedMessage)
+    }
 
     await this.emitProtectionEvent({
       userId: position.user.profile.id,
@@ -772,10 +1134,36 @@ class ProtectionWorker {
   }
 
   private async evaluatePosition(managed: ManagedPosition, price: number) {
-    const snapshot = (managed.record.strategyConfig || {
-      config: buildStrategyConfig(managed.user.profile),
-      runtime: {}
-    }) as StrategySnapshot
+    const snapshot = normalizeStrategySnapshot(
+      managed.record.strategyConfig,
+      managed.user.profile
+    )
+
+    const activeExitPrice = managed.record.activeExitPrice
+      ? Number(managed.record.activeExitPrice)
+      : null
+    const activeExitOrderId = managed.record.activeExitOrderId
+    const mode = managed.record.tradingMode as TradingModeType
+    const orderService = this.getOrderServiceForMode(managed.user, mode)
+    if (activeExitOrderId && orderService.isLiveTrading()) {
+      const now = Date.now()
+      const lastCheck = snapshot.runtime?.lastExitOrderCheck ?? 0
+      if (now - lastCheck > 30000) {
+        snapshot.runtime = { ...snapshot.runtime, lastExitOrderCheck: now }
+        const exitOrder = await orderService.fetchOrder(managed.record.symbol, activeExitOrderId)
+        if (exitOrder && exitOrder.status && exitOrder.status.toUpperCase() === 'FILLED') {
+          const executed = Number(exitOrder.executedQty || 0)
+          const quoteQty = Number(exitOrder.cummulativeQuoteQty || 0)
+          const exitPrice =
+            executed > 0 && quoteQty > 0 ? quoteQty / executed : price
+          await this.closePosition(managed, 'External SL filled', exitPrice, {
+            skipExchange: true,
+            exitOrder
+          })
+          return
+        }
+      }
+    }
 
     const previousTake = managed.record.currentTakeProfit
       ? Number(managed.record.currentTakeProfit)
@@ -783,6 +1171,7 @@ class ProtectionWorker {
     const previousStop = managed.record.currentStopLoss
       ? Number(managed.record.currentStopLoss)
       : null
+    const previousBreakEvenStep = snapshot.runtime?.breakEvenStep ?? 0
     const result = StrategyEngine.evaluate({
       side: managed.record.side,
       entryPrice: Number(managed.record.entryPrice),
@@ -795,14 +1184,103 @@ class ProtectionWorker {
       return
     }
 
+    // Check if we need to update the exchange SL order (trailing stop)
+    let newExitOrderId = activeExitOrderId
+    let newExitPrice = activeExitPrice
+
+    const threshold = 1e-8
+    const nextBreakEvenStep = result.snapshot.runtime?.breakEvenStep ?? 0
+    const breakEvenStepChanged = nextBreakEvenStep !== previousBreakEvenStep
+    if (breakEvenStepChanged) {
+      console.log(
+        `[BE] ${managed.user.profile.id} ${managed.record.symbol} step ${previousBreakEvenStep} → ${nextBreakEvenStep}, SL=${result.stopLoss.toFixed(4)}`
+      )
+    }
+    const takeProfitChanged =
+      previousTake === null || Math.abs(previousTake - result.takeProfit) > threshold
+
+    const now = Date.now()
+    const lastExitSyncAttempt = result.snapshot.runtime?.lastExitSyncAttempt ?? 0
+    if (!activeExitOrderId && now - lastExitSyncAttempt > 60000) {
+      result.snapshot.runtime = {
+        ...result.snapshot.runtime,
+        lastExitSyncAttempt: now
+      }
+      const newSlOrder = await orderService.placeStopLossOrder(
+        managed.record.symbol,
+        Number(managed.record.positionSize),
+        result.stopLoss
+      )
+      if (newSlOrder && newSlOrder.orderId) {
+        newExitOrderId = String(newSlOrder.orderId)
+        newExitPrice = result.stopLoss
+        console.log(
+          `[Protection] ${managed.user.profile.id} placed missing SL for ${managed.record.symbol} @ ${result.stopLoss.toFixed(4)} orderId=${newSlOrder.orderId}`
+        )
+      } else if (orderService.isLiveTrading() && managed.record.tradingMode === 'spot') {
+        this.addPendingStopLoss(
+          managed.record.id,
+          managed.user.profile.id,
+          managed.record.symbol,
+          result.stopLoss,
+          Number(managed.record.positionSize)
+        )
+      }
+    }
+
+    // Only update exchange SL when a BE step changes or TP target changes.
+    if (activeExitOrderId && activeExitPrice !== null && (breakEvenStepChanged || takeProfitChanged)) {
+      const pricePrecision = await orderService.getPricePrecision(managed.record.symbol)
+      const minDelta = 1 / Math.pow(10, pricePrecision)
+      const isLong = managed.record.side === PositionSide.LONG
+      const shouldUpdateStop = isLong
+        ? result.stopLoss > activeExitPrice + minDelta
+        : result.stopLoss < activeExitPrice - minDelta
+      if (shouldUpdateStop) {
+        // Cancel old order
+        const cancelled = await orderService.cancelOrder(managed.record.symbol, activeExitOrderId)
+        if (cancelled) {
+          // Place new SL order at higher price
+          const newSlOrder = await orderService.placeStopLossOrder(
+            managed.record.symbol,
+            Number(managed.record.positionSize),
+            result.stopLoss
+          )
+
+          if (newSlOrder && newSlOrder.orderId) {
+            newExitOrderId = String(newSlOrder.orderId)
+            newExitPrice = result.stopLoss
+            console.log(
+              `[Protection] ${managed.user.profile.id} updated SL for ${managed.record.symbol}: ${activeExitPrice?.toFixed(4)} → ${result.stopLoss.toFixed(4)} orderId=${newSlOrder.orderId}`
+            )
+            const slMessage = `[Protection] ${managed.user.profile.id} SL updated ${managed.record.symbol}: ${activeExitPrice?.toFixed(4)} → ${result.stopLoss.toFixed(4)}`
+            const entryVirtual = isVirtualEntry(managed.record.entryOrderPayload)
+            // For live users: only notify real positions. For virtual users: notify all. Always tag.
+            if (!orderService.isLiveTrading() || !entryVirtual) {
+              notifyTelegramTagged(managed.user, slMessage)
+            }
+          }
+        }
+      }
+    }
+
+    const updateData: Prisma.PositionStateUpdateInput = {
+      strategyConfig: result.snapshot as unknown as Prisma.InputJsonValue,
+      currentTakeProfit: new Prisma.Decimal(result.takeProfit),
+      currentStopLoss: new Prisma.Decimal(result.stopLoss)
+    }
+
+    if (newExitOrderId !== activeExitOrderId) {
+      updateData.activeExitOrderId = newExitOrderId
+    }
+    if (newExitPrice !== activeExitPrice && newExitPrice !== null) {
+      updateData.activeExitPrice = new Prisma.Decimal(newExitPrice)
+    }
+
     const updated = await this.runWithPrisma(client =>
       client.positionState.update({
         where: { id: managed.record.id },
-        data: {
-          strategyConfig: result.snapshot as unknown as Prisma.InputJsonValue,
-          currentTakeProfit: new Prisma.Decimal(result.takeProfit),
-          currentStopLoss: new Prisma.Decimal(result.stopLoss)
-        }
+        data: updateData
       })
     )
 
@@ -1031,6 +1509,26 @@ class ProtectionWorker {
     return code === -2010 || code === -1102
   }
 
+  private isNotionalError(error: any) {
+    if (!error) return false
+    const message: string | undefined = error?.message || error?.response?.data?.msg
+    if (message && /notional/i.test(message)) {
+      return true
+    }
+    const code = error?.response?.data?.code
+    return code === -1013
+  }
+
+  private isInvalidQuantityError(error: any) {
+    if (!error) return false
+    const message: string | undefined = error?.message || error?.response?.data?.msg
+    if (message && /invalid quantity/i.test(message)) {
+      return true
+    }
+    const code = error?.response?.data?.code
+    return code === -1013
+  }
+
   private async emitProtectionEvent(message: ProtectionActionMessage) {
     try {
       if (!this.producer) return
@@ -1061,6 +1559,10 @@ class ProtectionWorker {
       clearInterval(this.spotSyncHandle)
       this.spotSyncHandle = undefined
     }
+    for (const stream of this.userStreams.values()) {
+      await stream.close()
+    }
+    this.userStreams.clear()
     if (this.consumer) {
       try {
         await this.consumer.disconnect()
@@ -1086,15 +1588,39 @@ function buildStrategyConfig(profile: UserTradingProfile): StrategyConfig {
     const isPercent = plusValue.trim().endsWith('%')
     // Поддержка нового формата (step) и старого (profit)
     const stepValue = profile.breakEven.step || profile.breakEven.profit || '0.6%'
+    // Парсим массив steps если задан: ["0.3%", "0.6%", "1%", "1.2%", "1.5%"]
+    const stepsArray = profile.breakEven.steps?.map(s => parsePercent(String(s)))
     config.breakEven = {
       enabled: true,
       stepPercent: parsePercent(stepValue),
+      ...(stepsArray && stepsArray.length > 0 ? { steps: stepsArray } : {}),
       ...(isPercent
         ? { plusPercent: Math.max(0, parsePercent(plusValue)) }
         : { plusAbsolute: Math.max(0, Number(plusValue)) })
     }
   }
   return config
+}
+
+function isValidStrategyConfig(config: any): config is StrategyConfig {
+  return (
+    config &&
+    Number.isFinite(config.takeProfitPercent) &&
+    Number.isFinite(config.stopLossPercent)
+  )
+}
+
+function normalizeStrategySnapshot(
+  raw: unknown,
+  profile: UserTradingProfile
+): StrategySnapshot {
+  const fallback: StrategySnapshot = { config: buildStrategyConfig(profile), runtime: {} }
+  if (!raw || typeof raw !== 'object') return fallback
+  const candidate = raw as Partial<StrategySnapshot>
+  const config = isValidStrategyConfig(candidate.config) ? candidate.config : fallback.config
+  const runtime =
+    candidate.runtime && typeof candidate.runtime === 'object' ? candidate.runtime : {}
+  return { config, runtime }
 }
 
 function parsePercent(source: string) {
@@ -1105,7 +1631,10 @@ function parsePercent(source: string) {
   return Number(trimmed)
 }
 
-function deriveAveragePrice(order: BinanceOrderResponse | null, fallbackQty: number) {
+function deriveAveragePrice(
+  order: BinanceOrderResponse | BinanceOrderQueryResponse | null,
+  fallbackQty: number
+) {
   if (!order) return undefined
   const executedQty = Number(order.executedQty || fallbackQty)
   const quoteQty = Number(order.cummulativeQuoteQty || 0)

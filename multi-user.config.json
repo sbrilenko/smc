@@ -4,8 +4,8 @@
       "id": "demo-user",
       "telegramId": "222382817",
       "active": true,
-      "binanceKey": "ZhsfcM8K5xMoJ06QbgApNQhJoEg17QSzox8VXl4ie8EOxNKUyDaR7vdoYpKEWl23",
-      "binanceSecret": "PtNuIRvBzZ6sY7eJHCzKpv5fyJxrAK4FySj0kTW963VPJTDfHmL2hNuU74tgqhO8",
+      "binanceKey": "",
+      "binanceSecret": "",
       "trading": "spot",
       "leverage": "5",
       "amountPerOrder": "10%",
@@ -14,7 +14,7 @@
       "defensiveStrategy": true,
       "breakEven": {
         "enabled": true,
-        "step": "0.6%",
+        "steps": ["0.5%", "0.7%", "1%", "1.2%", "1.5%", "1.8%", "2.1%", "2.4%"],
         "plus": "0.05"
       }
     },
@@ -32,7 +32,7 @@
       "defensiveStrategy": true,
       "breakEven": {
         "enabled": true,
-        "step": "0.6%",
+        "steps": ["0.5%", "0.7%", "1%", "1.2%", "1.5%", "1.8%", "2.1%", "2.4%"],
         "plus": "0.05"
       }
     }

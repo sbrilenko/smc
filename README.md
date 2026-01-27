@@ -82,8 +82,24 @@ You can keep several configs (e.g. `multi-server.generated.json` vs. a hand-cura
 
 ### 2) Launch everything
 
+**With classic strategy (original logic):**
+
 ```bash
+# Ensure strategy.config.json has "active": "classic"
 docker compose up -d --build
+```
+
+**With retest strategy (entry after pullback):**
+
+```bash
+# Edit strategy.config.json: set "active": "retest"
+docker compose up -d --build
+```
+
+**Full command (generate pools + launch):**
+
+```bash
+npm run generate:pools -- --top 60 --pool 20 --min-price 0.01 --start-port 3200 --output multi-server.config.json && docker compose up -d --build
 ```
 
 What this does:
@@ -98,6 +114,22 @@ View logs with:
 ```bash
 docker compose logs -f smc-app
 ```
+
+### 3) Switch strategies without rebuild
+
+To change strategy without rebuilding the Docker image:
+
+```bash
+# Switch to retest strategy
+# Edit strategy.config.json: "active": "retest"
+docker compose restart smc-app
+
+# Switch back to classic
+# Edit strategy.config.json: "active": "classic"
+docker compose restart smc-app
+```
+
+The `strategyWorker` reads `strategy.config.json` on startup and launches the appropriate strategy module.
 
 Shut everything down:
 
@@ -147,6 +179,48 @@ Each entry represents an independent trading profile (Telegram destinations, Bin
 
 If API keys are missing the protection worker runs in **virtual mode**: positions are still recorded in Postgres and Telegram, but no exchange order is submitted. When keys exist, the worker attempts real spot/futures orders (isolated margin for futures). Users can switch between `spot` and `futures` without schema changes.
 
+### Strategy configuration (`strategy.config.json`)
+
+The system supports multiple trading strategies via a global switcher. The active strategy is selected in `strategy.config.json`:
+
+```json
+{
+  "active": "classic",
+  "strategies": {
+    "classic": {
+      "description": "Original logic - no changes"
+    },
+    "retest": {
+      "description": "Entry after pullback, reversal protection",
+      "params": {
+        "pullbackPercent": 0.3,
+        "minTradeLifetimeSec": 30,
+        "minStopDistancePercent": 0.8,
+        "maxStopDistancePercent": 2.5,
+        "signalExpirationSec": 300,
+        "useLimitOrders": false
+      }
+    }
+  }
+}
+```
+
+| Strategy | Description |
+| --- | --- |
+| `classic` | Original protection worker logic. Entry on signal, fixed SL/TP from user config, break-even trailing. |
+| `retest` | Waits for price pullback before entry, structural stop loss, minimum trade lifetime protection against instant reversals. |
+
+**Retest strategy parameters:**
+
+| Parameter | Description |
+| --- | --- |
+| `pullbackPercent` | Minimum pullback from impulse before entry (0.3 = 30%) |
+| `minTradeLifetimeSec` | Seconds before allowing reversal close (protects from instant losses) |
+| `minStopDistancePercent` | Skip entry if stop distance < this value (0.8 = 0.8%) |
+| `maxStopDistancePercent` | Skip entry if stop distance > this value (2.5 = 2.5%) |
+| `signalExpirationSec` | How long signal waits for retest before expiring (300 = 5 min) |
+| `useLimitOrders` | Use limit orders instead of market for entry |
+
 ### Environment file (`.env`)
 
 Important keys:
@@ -175,7 +249,10 @@ docker compose up -d kafka zookeeper postgres redis
 # Launch pool servers with the current config
 npm run multi-server -- --config multi-server.config.json --workers 2
 
-# Start protection worker only
+# Start strategy worker (reads strategy.config.json, picks classic/retest)
+npm run strategy-worker
+
+# Or start classic protection worker directly (bypasses strategy switcher)
 npm run protection-worker
 
 # Generate Prisma client / migrations
@@ -184,6 +261,14 @@ npx prisma migrate dev --name init-protection
 ```
 
 Use `npm run recheck-worker` if you need to scale rechecks separately from the manager.
+
+**Switching strategies locally:**
+
+```bash
+# Edit strategy.config.json: "active": "retest"
+# Then restart the strategy worker (Ctrl+C and re-run)
+npm run strategy-worker
+```
 
 ---
 
@@ -209,11 +294,12 @@ Use `npm run recheck-worker` if you need to scale rechecks separately from the m
 | --- | --- |
 | `npm run generate:pools -- --top 60 --pool 20 --min-price 0.01` | Produce/refresh the pool config. |
 | `docker compose up -d --build` | Build and launch the full stack (Kafka, DB, workers). |
-| `docker compose logs -f smc-app` | Follow application logs (servers, recheck workers, protection worker). |
+| `docker compose restart smc-app` | Restart app (use after changing `strategy.config.json`). |
+| `docker compose logs -f smc-app` | Follow application logs (servers, recheck workers, strategy worker). |
 | `npm run multi-server -- --config custom.json --workers 4` | Launch multi-server outside Docker with a custom config. |
-| `npm run protection-worker` | Standalone protection worker (useful for debugging Telegram/Binance integration). |
-| `npm run prisma:studio` (if defined) / `npx prisma studio` | Inspect Postgres tables managed by Prisma. |
-| `npm test` / `npm run lint` | Standard quality gates if defined in package.json. |
+| `npm run strategy-worker` | Standalone strategy worker (reads `strategy.config.json`). |
+| `npm run protection-worker` | Standalone classic protection worker (bypasses strategy switcher). |
+| `npx prisma studio` | Inspect Postgres tables managed by Prisma. |
 
 ---
 

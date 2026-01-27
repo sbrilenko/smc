@@ -39,6 +39,7 @@ export interface OrderDecisionMessage {
   recheckPrice: number
   signal: 'BOS' | 'CHoCH'
   level: 'high' | 'low'
+  structure: 'swing' | 'internal'
   decidedAt: number
 }
 

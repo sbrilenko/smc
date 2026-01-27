@@ -45,7 +45,18 @@ services:
         condition: service_healthy
     environment:
       KAFKA_BROKERS: kafka:9092
-    command: ["npm", "run", "multi-server", "--", "--workers", "2"]
+    volumes:
+      - ./multi-server.config.json:/app/multi-server.config.json
+      - ./multi-user.config.json:/app/multi-user.config.json
+      - ./strategy.config.json:/app/strategy.config.json
+    command: >
+      npm run multi-server --
+      --workers 2
+      --top 60
+      --pool 20
+      --min-price 0.01
+      --start-port 3200
+      --auto-refresh 1h
 
 volumes:
   zookeeper-data:

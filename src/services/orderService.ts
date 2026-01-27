@@ -4,6 +4,7 @@ import {
   BinanceOrderQueryResponse,
   BinanceFuturesPosition
 } from '../integrations/binanceGateway.js'
+import { BinanceUserDataStream } from '../data/binanceUserStream.js'
 import { loadMultiUserConfig, UserTradingProfile } from '../config/multiUser.js'
 
 type OrderSide = 'buy' | 'sell'
@@ -76,6 +77,10 @@ export class OrderService {
     this.amountDescriptor = parseAmountDescriptor(profile.amountPerOrder)
   }
 
+  async syncTime(force = false): Promise<void> {
+    await this.gateway.syncTime(force)
+  }
+
   async submitMarketOrder(symbol: string, side: OrderSide): Promise<OrderResult> {
     const { baseAsset, quoteAsset } = resolveSymbol(symbol)
     const price = await this.gateway.getSymbolPrice(symbol)
@@ -123,6 +128,20 @@ export class OrderService {
         )
       }
       effectiveQty = Math.max(targetQty, 0)
+      const filters = await this.getSymbolFilters(symbol)
+      if (filters) {
+        const { minQty, maxQty, stepSize, minNotional } = filters
+        effectiveQty = Math.min(Math.max(effectiveQty, minQty), maxQty)
+        if (stepSize > 0) {
+          effectiveQty = Math.floor(effectiveQty / stepSize) * stepSize
+        }
+        if (minNotional > 0) {
+          const price = await this.safeGetPrice(symbol)
+          if (price > 0 && effectiveQty * price < minNotional) {
+            throw new Error('Notional too small')
+          }
+        }
+      }
       if (effectiveQty <= 0) {
         throw new Error(`Insufficient ${baseAsset} balance to close ${symbol}`)
       }
@@ -333,6 +352,11 @@ export class OrderService {
     return this.gateway.getAssetBalance(baseAsset)
   }
 
+  async getBaseAssetBalanceDetail(symbol: string) {
+    const { baseAsset } = resolveSymbol(symbol)
+    return this.gateway.getAssetBalanceDetail(baseAsset)
+  }
+
   async listSpotBalances() {
     if (this.profile.trading !== 'spot') return []
     return this.gateway.listSpotBalances()
@@ -520,6 +544,147 @@ export class OrderService {
       }
     }
     return current
+  }
+
+  async placeTakeProfitOrder(
+    symbol: string,
+    quantity: number,
+    targetPrice: number
+  ): Promise<BinanceOrderResponse | null> {
+    try {
+      const precision = await this.getQuantityPrecision(symbol)
+      const pricePrecision = await this.gateway.getPricePrecision(symbol)
+      const response = await this.gateway.placeLimitOrder(
+        symbol,
+        'SELL',
+        quantity,
+        targetPrice,
+        precision,
+        pricePrecision
+      )
+      console.log(
+        `[OrderService] (${this.profile.id}) TP LIMIT SELL ${symbol} qty=${quantity.toFixed(6)} price=${targetPrice.toFixed(4)} orderId=${response.orderId}`
+      )
+      return response
+    } catch (error: any) {
+      console.log(error);
+      console.error(`[OrderService] (${this.profile.id}) TP order failed for ${symbol}: ${error.message}`)
+      return null
+    }
+  }
+
+  async placeStopLossOrder(
+    symbol: string,
+    quantity: number,
+    stopPrice: number
+  ): Promise<BinanceOrderResponse | null> {
+    try {
+        console.log(
+            `[OrderService placeStopLossOrder] (${this.profile.id}) SL order ${symbol} qty=${quantity.toFixed(6)} stopPrice=${stopPrice.toFixed(4)}`
+        )
+      const precision = await this.getQuantityPrecision(symbol)
+      const pricePrecision = await this.gateway.getPricePrecision(symbol)
+      const response = await this.gateway.placeStopLossOrder(
+        symbol,
+        'SELL',
+        quantity,
+        stopPrice,
+        precision,
+        pricePrecision
+      )
+      console.log(
+        `[OrderService] (${this.profile.id}) SL order ${symbol} qty=${quantity.toFixed(6)} stopPrice=${stopPrice.toFixed(4)} orderId=${response.orderId}`
+      )
+      return response
+    } catch (error: any) {
+      const errorMessage = formatBinanceError(error)
+      if (this.profile.trading === 'spot' && /insufficient/i.test(errorMessage)) {
+        const { baseAsset } = resolveSymbol(symbol)
+        const available = await this.gateway.getAssetBalance(baseAsset)
+        const safetyQty = available > 0 ? available * (1 - OrderService.FEE_BUFFER) : available
+        const filters = await this.getSymbolFilters(symbol)
+        const minQty = filters?.minQty ?? 0
+        const maxQty = filters?.maxQty ?? Number.POSITIVE_INFINITY
+        const stepSize = filters?.stepSize ?? 0
+        const minNotional = filters?.minNotional ?? 0
+        if (!Number.isFinite(safetyQty) || safetyQty <= 0) {
+          console.warn(
+            `[OrderService] (${this.profile.id}) SL skipped for ${symbol}: available balance is zero`
+          )
+          return null
+        }
+        let adjusted = Math.min(safetyQty, maxQty)
+        if (stepSize > 0) {
+          adjusted = Math.floor(adjusted / stepSize) * stepSize
+        }
+        if (adjusted < minQty) {
+          console.warn(
+            `[OrderService] (${this.profile.id}) SL skipped for ${symbol}: available ${safetyQty.toFixed(
+              6
+            )} below minQty ${minQty}`
+          )
+          return null
+        }
+        if (minNotional > 0 && adjusted * stopPrice < minNotional) {
+          console.warn(
+            `[OrderService] (${this.profile.id}) SL skipped for ${symbol}: notional ${(adjusted * stopPrice).toFixed(
+              4
+            )} below minNotional ${minNotional}`
+          )
+          return null
+        }
+        const precision = await this.getQuantityPrecision(symbol)
+        const pricePrecision = await this.gateway.getPricePrecision(symbol)
+        const response = await this.gateway.placeStopLossOrder(
+          symbol,
+          'SELL',
+          adjusted,
+          stopPrice,
+          precision,
+          pricePrecision
+        )
+        console.log(
+          `[OrderService] (${this.profile.id}) SL order ${symbol} qty=${adjusted.toFixed(
+            6
+          )} stopPrice=${stopPrice.toFixed(4)} orderId=${response.orderId} (clamped to balance)`
+        )
+        return response
+      }
+      console.error(
+        `[OrderService] (${this.profile.id}) SL order failed for ${symbol}: ${errorMessage}`
+      )
+      return null
+    }
+  }
+
+  async cancelOrder(symbol: string, orderId: string | number): Promise<boolean> {
+    try {
+      const result = await this.gateway.cancelOrder(symbol, orderId)
+      if (result) {
+        console.log(`[OrderService] (${this.profile.id}) Cancelled order ${orderId} for ${symbol}`)
+      }
+      return result
+    } catch (error: any) {
+      console.error(`[OrderService] (${this.profile.id}) Cancel order failed: ${error.message}`)
+      return false
+    }
+  }
+
+  async getOpenOrders(symbol: string) {
+    return this.gateway.getOpenOrders(symbol)
+  }
+
+  async getPricePrecision(symbol: string) {
+    return this.gateway.getPricePrecision(symbol)
+  }
+
+  startUserDataStream(onEvent: (payload: any) => void) {
+    if (!this.gateway.liveTrading) return null
+    return new BinanceUserDataStream({
+      gateway: this.gateway,
+      tradingMode: this.profile.trading,
+      onEvent
+    })
   }
 }
 
